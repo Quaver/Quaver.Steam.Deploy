@@ -23,7 +23,9 @@ namespace Quaver.Steam.Deploy
 
         private static string BuildLogsPath => Path.Combine(CurrentDirectory, "logs");
 
-        private static string SourceCodePath => Path.Combine(CurrentDirectory, "quaver");
+        private static string SourceCodePath => Configuration?.UseLocalRepository == true
+            ? ResolveLocalRepositoryPath()
+            : Path.Combine(CurrentDirectory, "quaver");
 
         private static string ClientProjectPath => Path.Combine(SourceCodePath, "Quaver", "Quaver.csproj");
 
@@ -37,15 +39,9 @@ namespace Quaver.Steam.Deploy
 
         private static Config Configuration { get; set; }
 
-        private static bool UploadIntelMacBuild { get; set; }
-        
         private static List<GameBuild> GameBuilds { get; set; } = new();
 
-        private static bool IncludeIntelMacBuild => !Configuration.DeployToSteam || UploadIntelMacBuild;
-
-        private static string[] Platforms => IncludeIntelMacBuild
-            ? new[] { "win-x64", "linux-x64", "osx-arm64", "osx-x64" }
-            : new[] { "win-x64", "linux-x64", "osx-arm64" };
+        private static string[] Platforms => new[] { "win-x64", "linux-x64", "osx-arm64" };
 
         private static string[] DeployPlatforms => Platforms;
 
@@ -60,15 +56,22 @@ namespace Quaver.Steam.Deploy
             CleanUp();
             GameVersion();
             Branch();
-            PromptForIntelMacBuild();
             CloneProject();
             BuildProject();
-            MacAppPackager.Package(CurrentDirectory, CompiledBuildPath, SourceCodePath, Version, Configuration,
-                IncludeIntelMacBuild);
-            ObfuscateClient();
-            HashProject();
-            SubmitHashes();
-            Deploy();
+
+            if (Configuration.UseLocalRepository)
+            {
+                Console.WriteLine("UseLocalRepository is enabled; skipping ObfuscateClient, HashProject, SubmitHashes, and Deploy.");
+                MacAppPackager.Package(CurrentDirectory, CompiledBuildPath, SourceCodePath, Version, Configuration);
+            }
+            else
+            {
+                ObfuscateClient();
+                HashProject();
+                MacAppPackager.Package(CurrentDirectory, CompiledBuildPath, SourceCodePath, Version, Configuration);
+                SubmitHashes();
+                Deploy();
+            }
 
             // Avoid closing console
             Console.WriteLine("Press any key to close");
@@ -77,14 +80,41 @@ namespace Quaver.Steam.Deploy
 
         private static void CleanUp()
         {
-            // Delete source code
-            DeleteAndCreate(SourceCodePath);
+            if (Configuration.UseLocalRepository)
+            {
+                Console.WriteLine($"Using local repository at {SourceCodePath}; skipping source cleanup.");
+            }
+            else
+            {
+                // Delete source code
+                DeleteAndCreate(SourceCodePath);
+            }
+
             // Delete builds
             DeleteAndCreate(CompiledBuildPath);
             // Delete app_build.vdf
             var appBuildPath = Path.Combine(CurrentDirectory, "Scripts", "app_build.vdf");
             if (File.Exists(appBuildPath))
                 File.Delete(appBuildPath);
+        }
+
+        private static string ResolveLocalRepositoryPath()
+        {
+            if (string.IsNullOrWhiteSpace(Configuration.LocalRepositoryPath))
+                throw new InvalidOperationException("UseLocalRepository is true, but LocalRepositoryPath is empty in config.json.");
+
+            var resolvedPath = Path.IsPathRooted(Configuration.LocalRepositoryPath)
+                ? Path.GetFullPath(Configuration.LocalRepositoryPath)
+                : Path.GetFullPath(Path.Combine(CurrentDirectory, Configuration.LocalRepositoryPath));
+
+            if (!Directory.Exists(resolvedPath))
+                throw new DirectoryNotFoundException($"LocalRepositoryPath does not exist: {resolvedPath}");
+
+            var projectPath = Path.Combine(resolvedPath, "Quaver", "Quaver.csproj");
+            if (!File.Exists(projectPath))
+                throw new FileNotFoundException($"Could not find Quaver.csproj inside LocalRepositoryPath: {projectPath}", projectPath);
+
+            return resolvedPath;
         }
 
         private static void DeleteAndCreate(string path)
@@ -115,47 +145,26 @@ namespace Quaver.Steam.Deploy
 
         private static void Branch()
         {
+            if (Configuration.UseLocalRepository)
+            {
+                Console.WriteLine("UseLocalRepository is enabled; skipping branch prompt.");
+                return;
+            }
+
             Console.Write("Enter which branch we are building: ");
 
             while (string.IsNullOrEmpty(RepoBranch))
                 RepoBranch = Console.ReadLine();
         }
 
-        private static void PromptForIntelMacBuild()
-        {
-            if (!Configuration.DeployToSteam)
-                return;
-
-            while (true)
-            {
-                Console.Write("Upload a new Intel macOS build to Steam? [y/N] ");
-                var answer = Console.ReadLine()?.Trim();
-
-                if (string.IsNullOrEmpty(answer) ||
-                    answer.Equals("n", StringComparison.OrdinalIgnoreCase) ||
-                    answer.Equals("no", StringComparison.OrdinalIgnoreCase))
-                {
-                    UploadIntelMacBuild = false;
-                    Console.WriteLine(
-                        "Skipping Intel macOS depot 980614. Intel users are not supported on this canary build; " +
-                        "the stable Intel build is unchanged.");
-                    return;
-                }
-
-                if (answer.Equals("y", StringComparison.OrdinalIgnoreCase) ||
-                    answer.Equals("yes", StringComparison.OrdinalIgnoreCase))
-                {
-                    UploadIntelMacBuild = true;
-                    Console.WriteLine("Intel macOS depot 980614 will be built and uploaded.");
-                    return;
-                }
-
-                Console.WriteLine("Please answer y/yes or n/no. Press Enter to skip the Intel build.");
-            }
-        }
-
         private static void CloneProject()
         {
+            if (Configuration.UseLocalRepository)
+            {
+                Console.WriteLine($"Skipping clone; using local repository: {SourceCodePath}");
+                return;
+            }
+
             var scriptContent =
                 $"git clone --recurse-submodules -b {RepoBranch} --single-branch {Configuration.Repository} {SourceCodePath}";
             
@@ -167,9 +176,10 @@ namespace Quaver.Steam.Deploy
 
         private static void BuildProject()
         {
-            // Update project version
+            // Update project version only for freshly cloned repos so local checkouts stay clean
             // Temporary fix until we ship Monogame dll instead of submodule
-            UpdateProjectVersion(ClientProjectPath, Version);
+            if (!Configuration.UseLocalRepository)
+                UpdateProjectVersion(ClientProjectPath, Version);
             PrepareMacAppIcons();
             Directory.CreateDirectory(BuildLogsPath);
 
@@ -179,7 +189,7 @@ namespace Quaver.Steam.Deploy
                 Console.WriteLine($"Starting compiling {platform}! Log file: {logFilePath}");
                 var dir = Path.Combine(CompiledBuildPath, $"content-{platform}");
 
-                var succeeded = RunCommand("dotnet", new[]
+                var publishArgs = new List<string>
                 {
                     "publish",
                     ClientProjectPath,
@@ -194,7 +204,12 @@ namespace Quaver.Steam.Deploy
                     // "-p:PublishSingleFile=true",
                     "--self-contained",
                     "-clp:ErrorsOnly"
-                }, true, logFilePath);
+                };
+
+                if (Configuration.UseLocalRepository)
+                    publishArgs.Add($"-p:Version={Version}");
+
+                var succeeded = RunCommand("dotnet", publishArgs, true, logFilePath);
 
                 if (!succeeded)
                     throw new InvalidOperationException($"Failed to compile {platform}. See the full build log at: {logFilePath}");
@@ -429,7 +444,7 @@ namespace Quaver.Steam.Deploy
             var scriptsPath = Path.Combine(CurrentDirectory, "Scripts");
             var appBuildPath = Path.Combine(scriptsPath, "app_build.vdf");
             var appBuildTemplate = File.ReadAllText(Path.Combine(scriptsPath, "app_build.template.vdf"));
-            var appBuild = CreateAppBuild(appBuildTemplate, Version, UploadIntelMacBuild);
+            var appBuild = CreateAppBuild(appBuildTemplate, Version);
             File.Create(appBuildPath).Dispose();
             File.WriteAllText(appBuildPath, appBuild);
             
@@ -452,15 +467,9 @@ namespace Quaver.Steam.Deploy
             Console.WriteLine("Finished deploying!");
         }
 
-        private static string CreateAppBuild(string template, string version, bool includeIntelMacBuild)
+        private static string CreateAppBuild(string template, string version)
         {
-            var intelDepotEntry = includeIntelMacBuild
-                ? "    \"980614\" \"./depot_build_980614.vdf\""
-                : "";
-
-            return template
-                .Replace("{build_desc}", version)
-                .Replace("{intel_depot_entry}", intelDepotEntry);
+            return template.Replace("{build_desc}", version);
         }
 
         private static string GetSteamCmdExecutableName()

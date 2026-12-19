@@ -20,6 +20,16 @@ namespace Quaver.Steam.Deploy.Configuration
         ///     SSH URL of the repository
         /// </summary>
         public string Repository { get; set; } = "git@github.com:Quaver/Quaver.git";
+
+        /// <summary>
+        ///     When true, skips cloning and builds directly from <see cref="LocalRepositoryPath"/> for testing.
+        /// </summary>
+        public bool UseLocalRepository { get; set; }
+
+        /// <summary>
+        ///     Path to a local Quaver checkout used when <see cref="UseLocalRepository"/> is true.
+        /// </summary>
+        public string LocalRepositoryPath { get; set; } = "";
         
         /// <summary>
         ///     .NET Framework

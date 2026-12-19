@@ -22,33 +22,17 @@ internal static class MacAppPackager
     private const string DocumentIconFilePlaceholder = "__QUAVER_DOCUMENT_ICON_FILE__";
 
     internal static void Package(string currentDirectory, string compiledBuildPath, string sourceCodePath, string version,
-        Config configuration, bool includeIntelBuild)
+        Config configuration)
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             throw new PlatformNotSupportedException("macOS packaging requires Xcode command-line tools and must be run on macOS.");
 
-        var compiledLauncherPath = CompileAppLauncher(currentDirectory, compiledBuildPath);
-
-        try
-        {
-            PackageArchitecture(currentDirectory, compiledBuildPath, sourceCodePath, version, configuration,
-                compiledLauncherPath, "osx-arm64", "arm64");
-
-            if (includeIntelBuild)
-            {
-                PackageArchitecture(currentDirectory, compiledBuildPath, sourceCodePath, version, configuration,
-                    compiledLauncherPath, "osx-x64", "x86_64");
-            }
-        }
-        finally
-        {
-            if (File.Exists(compiledLauncherPath))
-                File.Delete(compiledLauncherPath);
-        }
+        PackageArchitecture(currentDirectory, compiledBuildPath, sourceCodePath, version, configuration,
+            "osx-arm64", "arm64");
     }
 
     private static void PackageArchitecture(string currentDirectory, string compiledBuildPath, string sourceCodePath,
-        string version, Config configuration, string compiledLauncherPath, string runtimeIdentifier, string architecture)
+        string version, Config configuration, string runtimeIdentifier, string architecture)
     {
         Console.WriteLine($"Creating {runtimeIdentifier} macOS app...");
 
@@ -60,6 +44,8 @@ internal static class MacAppPackager
         var appPath = Path.Combine(macAppBuildPath, AppName);
         DeleteDirectoryIfExists(appPath);
 
+        ReplaceRuntimeDockIcons(macAppBuildPath, currentDirectory);
+
         var contentsPath = Path.Combine(appPath, "Contents");
         var macOsPath = Path.Combine(contentsPath, "MacOS");
         var resourcesPath = Path.Combine(contentsPath, "Resources");
@@ -70,56 +56,45 @@ internal static class MacAppPackager
         var iconName = CopyIconComposerAppIcon(resourcesPath, currentDirectory, configuration);
         var iconFileName = CopyAppIcon(resourcesPath, currentDirectory, sourceCodePath, configuration);
         var documentIconFileName = CopyDocumentIcon(resourcesPath, currentDirectory, sourceCodePath, configuration, iconFileName);
-        ReplaceRuntimeDockIcons(macAppBuildPath, currentDirectory);
 
-        var launcherPath = Path.Combine(macOsPath, "Quaver");
-        File.Copy(compiledLauncherPath, launcherPath, true);
-        RunCommand("chmod", new[] { "+x", launcherPath }, currentDirectory);
-        RunCommand("chmod", new[] { "+x", Path.Combine(macAppBuildPath, "Quaver") }, currentDirectory);
+        MoveBuildContentsIntoBundle(macAppBuildPath, macOsPath);
+
+        var executablePath = Path.Combine(macOsPath, "Quaver");
+        if (!File.Exists(executablePath))
+            throw new FileNotFoundException($"Could not find the macOS executable inside app bundle: {executablePath}", executablePath);
+
+        RunCommand("chmod", new[] { "+x", executablePath }, currentDirectory);
 
         RenderInfoPlist(currentDirectory, Path.Combine(contentsPath, "Info.plist"), version, iconFileName, iconName,
             documentIconFileName);
 
-        ValidatePackage(macAppBuildPath, launcherPath, runtimeIdentifier, architecture, currentDirectory);
+        ValidatePackage(macOsPath, runtimeIdentifier, architecture, currentDirectory);
 
         Console.WriteLine($"Created {runtimeIdentifier} macOS app at {appPath}");
+    }
+
+    private static void MoveBuildContentsIntoBundle(string macAppBuildPath, string macOsPath)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(macAppBuildPath).ToArray())
+        {
+            var entryName = Path.GetFileName(entry);
+
+            if (entryName.Equals(AppName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var destinationPath = Path.Combine(macOsPath, entryName);
+
+            if (Directory.Exists(entry))
+                Directory.Move(entry, destinationPath);
+            else
+                File.Move(entry, destinationPath, true);
+        }
     }
 
     private static void DeleteDirectoryIfExists(string path)
     {
         if (Directory.Exists(path))
             Directory.Delete(path, true);
-    }
-
-    private static string CompileAppLauncher(string currentDirectory, string compiledBuildPath)
-    {
-        var sourcePath = Path.Combine(currentDirectory, "MacOS", "QuaverLauncher.m");
-
-        if (!File.Exists(sourcePath))
-            throw new FileNotFoundException($"Could not find the macOS launcher source: {sourcePath}", sourcePath);
-
-        var launcherPath = Path.Combine(compiledBuildPath, "QuaverLauncher");
-
-        RunCommand("xcrun", new[]
-        {
-            "clang",
-            "-fobjc-arc",
-            "-framework",
-            "Cocoa",
-            "-mmacosx-version-min=10.15",
-            "-arch",
-            "arm64",
-            "-arch",
-            "x86_64",
-            sourcePath,
-            "-o",
-            launcherPath
-        }, currentDirectory);
-
-        RequireMachOArchitecture(launcherPath, "arm64", currentDirectory);
-        RequireMachOArchitecture(launcherPath, "x86_64", currentDirectory);
-
-        return launcherPath;
     }
 
     private static void RenderInfoPlist(string currentDirectory, string destinationPath, string version,
@@ -445,12 +420,11 @@ internal static class MacAppPackager
         }
     }
 
-    private static void ValidatePackage(string buildPath, string launcherPath, string runtimeIdentifier,
+    private static void ValidatePackage(string buildPath, string runtimeIdentifier,
         string architecture, string currentDirectory)
     {
         var requiredMachOBinaries = new[]
         {
-            launcherPath,
             Path.Combine(buildPath, "Quaver"),
             Path.Combine(buildPath, "libhostfxr.dylib"),
             Path.Combine(buildPath, "libhostpolicy.dylib"),
@@ -523,9 +497,7 @@ internal static class MacAppPackager
             throw new InvalidOperationException($"{path} does not contain a valid PE signature.");
 
         var machine = reader.ReadUInt16();
-        var expectedMachines = architecture == "x86_64"
-            ? new ushort[] { 0x8664, 0xc020 }
-            : new ushort[] { 0xaa64, 0xec20 };
+        var expectedMachines = new ushort[] { 0xaa64, 0xec20 };
 
         if (!expectedMachines.Contains(machine))
             throw new InvalidOperationException(

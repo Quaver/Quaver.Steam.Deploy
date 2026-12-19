@@ -3,16 +3,12 @@
 
 Developed for internal purposes. No support or documentation for this software is provided.
 
-## macOS Steam depots
+## macOS Steam depot
 
-The macOS self-contained publishes are packaged separately; they must not be merged with `lipo`.
+macOS deployments are ARM64-only (`osx-arm64`). Intel macOS (`osx-x64` / depot `980614`) is no longer built or
+uploaded by this tool.
 
 - Depot `980612` contains `content-osx-arm64` and must be restricted to macOS ARM64 in Steamworks.
-- Depot `980614` contains `content-osx-x64` and must be restricted to macOS x86_64 in Steamworks.
-
-Steam deployments ask whether to upload a new Intel build and default to no. A deployment that skips depot
-`980614` does not support Intel users on that canary build; it does not replace the Intel build already live on
-the stable/default branch.
 
 # License
 
