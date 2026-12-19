@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Xml.Linq;
 using Quaver.Steam.Deploy.Configuration;
 
@@ -12,27 +13,53 @@ internal static class MacAppPackager
 {
     private const string AppName = "Quaver.app";
 
-    private const string BundleIdentifier = "com.quavergame.Quaver";
+    private const string VersionPlaceholder = "__QUAVER_VERSION__";
 
-    internal static void Package(string currentDirectory, string compiledBuildPath, string sourceCodePath, string version, Config configuration)
+    private const string AppIconNamePlaceholder = "__QUAVER_APP_ICON_NAME__";
+
+    private const string AppIconFilePlaceholder = "__QUAVER_APP_ICON_FILE__";
+
+    private const string DocumentIconFilePlaceholder = "__QUAVER_DOCUMENT_ICON_FILE__";
+
+    internal static void Package(string currentDirectory, string compiledBuildPath, string sourceCodePath, string version,
+        Config configuration, bool includeIntelBuild)
     {
-        Console.WriteLine("Creating universal macOS build...");
-
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-            throw new PlatformNotSupportedException("Universal macOS packaging requires lipo and must be run on macOS.");
+            throw new PlatformNotSupportedException("macOS packaging requires Xcode command-line tools and must be run on macOS.");
 
-        var macAppBuildPath = Path.Combine(compiledBuildPath, "content-osx");
-        DeleteAndCreate(macAppBuildPath);
+        var compiledLauncherPath = CompileAppLauncher(currentDirectory, compiledBuildPath);
 
-        var x64BuildPath = Path.Combine(compiledBuildPath, "content-osx-x64");
-        var arm64BuildPath = Path.Combine(compiledBuildPath, "content-osx-arm64");
+        try
+        {
+            PackageArchitecture(currentDirectory, compiledBuildPath, sourceCodePath, version, configuration,
+                compiledLauncherPath, "osx-arm64", "arm64");
 
-        CopyDirectory(arm64BuildPath, macAppBuildPath);
-        CreateUniversalMachOBinaries(x64BuildPath, arm64BuildPath, macAppBuildPath, currentDirectory);
+            if (includeIntelBuild)
+            {
+                PackageArchitecture(currentDirectory, compiledBuildPath, sourceCodePath, version, configuration,
+                    compiledLauncherPath, "osx-x64", "x86_64");
+            }
+        }
+        finally
+        {
+            if (File.Exists(compiledLauncherPath))
+                File.Delete(compiledLauncherPath);
+        }
+    }
 
-        var executablePath = Path.Combine(macAppBuildPath, "Quaver");
+    private static void PackageArchitecture(string currentDirectory, string compiledBuildPath, string sourceCodePath,
+        string version, Config configuration, string compiledLauncherPath, string runtimeIdentifier, string architecture)
+    {
+        Console.WriteLine($"Creating {runtimeIdentifier} macOS app...");
+
+        var macAppBuildPath = Path.Combine(compiledBuildPath, $"content-{runtimeIdentifier}");
+
+        if (!Directory.Exists(macAppBuildPath))
+            throw new DirectoryNotFoundException($"Could not find the {runtimeIdentifier} publish: {macAppBuildPath}");
 
         var appPath = Path.Combine(macAppBuildPath, AppName);
+        DeleteDirectoryIfExists(appPath);
+
         var contentsPath = Path.Combine(appPath, "Contents");
         var macOsPath = Path.Combine(contentsPath, "MacOS");
         var resourcesPath = Path.Combine(contentsPath, "Resources");
@@ -46,16 +73,16 @@ internal static class MacAppPackager
         ReplaceRuntimeDockIcons(macAppBuildPath, currentDirectory);
 
         var launcherPath = Path.Combine(macOsPath, "Quaver");
-        CreateAppLauncher(launcherPath, macOsPath, currentDirectory);
+        File.Copy(compiledLauncherPath, launcherPath, true);
         RunCommand("chmod", new[] { "+x", launcherPath }, currentDirectory);
-        RunCommand("chmod", new[] { "+x", executablePath }, currentDirectory);
+        RunCommand("chmod", new[] { "+x", Path.Combine(macAppBuildPath, "Quaver") }, currentDirectory);
 
-        File.WriteAllText(Path.Combine(contentsPath, "Info.plist"), CreateInfoPlist(version, iconFileName, iconName, documentIconFileName));
+        RenderInfoPlist(currentDirectory, Path.Combine(contentsPath, "Info.plist"), version, iconFileName, iconName,
+            documentIconFileName);
 
-        // DeleteDirectoryIfExists(x64BuildPath);
-        DeleteDirectoryIfExists(arm64BuildPath);
+        ValidatePackage(macAppBuildPath, launcherPath, runtimeIdentifier, architecture, currentDirectory);
 
-        Console.WriteLine($"Created universal macOS build at {macAppBuildPath}");
+        Console.WriteLine($"Created {runtimeIdentifier} macOS app at {appPath}");
     }
 
     private static void DeleteDirectoryIfExists(string path)
@@ -64,10 +91,14 @@ internal static class MacAppPackager
             Directory.Delete(path, true);
     }
 
-    private static void CreateAppLauncher(string launcherPath, string buildDirectory, string currentDirectory)
+    private static string CompileAppLauncher(string currentDirectory, string compiledBuildPath)
     {
-        var sourcePath = Path.Combine(buildDirectory, "QuaverLauncher.m");
-        File.WriteAllText(sourcePath, CreateAppLauncherSource());
+        var sourcePath = Path.Combine(currentDirectory, "MacOS", "QuaverLauncher.m");
+
+        if (!File.Exists(sourcePath))
+            throw new FileNotFoundException($"Could not find the macOS launcher source: {sourcePath}", sourcePath);
+
+        var launcherPath = Path.Combine(compiledBuildPath, "QuaverLauncher");
 
         RunCommand("xcrun", new[]
         {
@@ -77,132 +108,57 @@ internal static class MacAppPackager
             "Cocoa",
             "-mmacosx-version-min=10.15",
             "-arch",
-            "x86_64",
-            "-arch",
             "arm64",
+            "-arch",
+            "x86_64",
             sourcePath,
             "-o",
             launcherPath
         }, currentDirectory);
 
-        File.Delete(sourcePath);
+        RequireMachOArchitecture(launcherPath, "arm64", currentDirectory);
+        RequireMachOArchitecture(launcherPath, "x86_64", currentDirectory);
+
+        return launcherPath;
     }
 
-    private static string CreateAppLauncherSource()
+    private static void RenderInfoPlist(string currentDirectory, string destinationPath, string version,
+        string iconFileName, string iconName, string documentIconFileName)
     {
-        return """
-               #import <Cocoa/Cocoa.h>
+        var templatePath = Path.Combine(currentDirectory, "MacOS", "Info.plist");
 
-               @interface QuaverAppDelegate : NSObject <NSApplicationDelegate>
-               @property(nonatomic) BOOL launchedGame;
-               @end
+        if (!File.Exists(templatePath))
+            throw new FileNotFoundException($"Could not find the macOS Info.plist template: {templatePath}", templatePath);
 
-               @implementation QuaverAppDelegate
+        File.Copy(templatePath, destinationPath, true);
 
-               - (NSString *)installDirectory {
-                   NSURL *bundleURL = [[NSBundle mainBundle] bundleURL];
-                   return [[[bundleURL URLByDeletingLastPathComponent] path] stringByStandardizingPath];
-               }
+        var plist = XDocument.Load(destinationPath, LoadOptions.PreserveWhitespace);
+        ReplacePlistPlaceholder(plist, VersionPlaceholder, version, false);
+        ReplacePlistPlaceholder(plist, AppIconNamePlaceholder, iconName, true);
+        ReplacePlistPlaceholder(plist, AppIconFilePlaceholder, GetPlistIconName(iconFileName), true);
+        ReplacePlistPlaceholder(plist, DocumentIconFilePlaceholder, GetPlistIconName(documentIconFileName), true);
 
-               - (void)launchQuaverWithArguments:(NSArray<NSString *> *)arguments {
-                   NSString *installDirectory = [self installDirectory];
-                   NSString *launcherPath = [installDirectory stringByAppendingPathComponent:@"Quaver"];
+        var unresolvedPlaceholders = plist.Descendants("string")
+            .Select(element => element.Value)
+            .Where(value => value.StartsWith("__QUAVER_", StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
 
-                   NSTask *task = [[NSTask alloc] init];
-                   task.executableURL = [NSURL fileURLWithPath:launcherPath];
-                   task.currentDirectoryURL = [NSURL fileURLWithPath:installDirectory isDirectory:YES];
-                   task.arguments = arguments ?: @[];
+        if (unresolvedPlaceholders.Length > 0)
+        {
+            throw new InvalidOperationException(
+                $"The macOS Info.plist contains unresolved placeholders: {string.Join(", ", unresolvedPlaceholders)}.");
+        }
 
-                   NSMutableDictionary *environment = [[[NSProcessInfo processInfo] environment] mutableCopy];
-                   environment[@"QUAVER_INSTALL_DIR"] = installDirectory;
-                   environment[@"SDL_APP_NAME"] = @"Quaver";
-                   task.environment = environment;
+        var documentType = plist.DocumentType;
 
-                   NSError *error = nil;
-                   if (![task launchAndReturnError:&error]) {
-                       NSLog(@"Failed to launch Quaver: %@", error);
-                   }
+        if (documentType != null && string.IsNullOrEmpty(documentType.InternalSubset))
+        {
+            documentType.ReplaceWith(
+                new XDocumentType(documentType.Name, documentType.PublicId, documentType.SystemId, null));
+        }
 
-                   self.launchedGame = YES;
-               }
-
-               - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-                   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                       if (!self.launchedGame) {
-                           [self launchQuaverWithArguments:@[]];
-                       }
-
-                       [NSApp terminate:nil];
-                   });
-               }
-
-               - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
-                   NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithCapacity:urls.count];
-
-                   for (NSURL *url in urls) {
-                       [arguments addObject:url.isFileURL ? url.path : url.absoluteString];
-                   }
-
-                   [self launchQuaverWithArguments:arguments];
-                   [NSApp terminate:nil];
-               }
-
-               - (BOOL)application:(NSApplication *)sender openFile:(NSString *)filename {
-                   [self launchQuaverWithArguments:@[filename]];
-                   [NSApp terminate:nil];
-                   return YES;
-               }
-
-               @end
-
-               int main(int argc, const char * argv[]) {
-                   @autoreleasepool {
-                       NSApplication *application = [NSApplication sharedApplication];
-                       QuaverAppDelegate *delegate = [[QuaverAppDelegate alloc] init];
-                       application.delegate = delegate;
-                       [application run];
-                   }
-
-                   return 0;
-               }
-               """;
-    }
-
-    private static string CreateInfoPlist(string version, string iconFileName, string iconName, string documentIconFileName)
-    {
-        var plistAppIconName = GetPlistIconName(iconFileName);
-        var plistDocumentIconName = GetPlistIconName(documentIconFileName);
-
-        var plist = new XDocument(
-            new XDeclaration("1.0", "UTF-8", null),
-            new XDocumentType("plist", "-//Apple//DTD PLIST 1.0//EN", "http://www.apple.com/DTDs/PropertyList-1.0.dtd", null),
-            new XElement("plist",
-                new XAttribute("version", "1.0"),
-                new XElement("dict",
-                    PlistKeyValue("CFBundleDevelopmentRegion", "en"),
-                    PlistKeyValue("CFBundleDisplayName", "Quaver"),
-                    PlistKeyValue("CFBundleExecutable", "Quaver"),
-                    PlistKeyValue("CFBundleIdentifier", BundleIdentifier),
-                    PlistKeyValue("CFBundleName", "Quaver"),
-                    PlistKeyValue("CFBundlePackageType", "APPL"),
-                    PlistKeyValue("CFBundleShortVersionString", version),
-                    PlistKeyValue("CFBundleVersion", version),
-                    PlistKeyValue("LSMinimumSystemVersion", "10.15"),
-                    PlistKeyValue("NSHighResolutionCapable", true),
-                    CreateUrlTypes(),
-                    CreateDocumentTypes(plistDocumentIconName),
-                    CreateExportedTypeDeclarations(plistDocumentIconName)
-                )
-            )
-        );
-
-        if (!string.IsNullOrEmpty(plistAppIconName))
-            plist.Root?.Element("dict")?.AddFirst(PlistKeyValue("CFBundleIconFile", plistAppIconName));
-
-        if (!string.IsNullOrEmpty(iconName))
-            plist.Root?.Element("dict")?.AddFirst(PlistKeyValue("CFBundleIconName", iconName));
-
-        return plist.ToString();
+        plist.Save(destinationPath, SaveOptions.DisableFormatting);
     }
 
     private static string GetPlistIconName(string iconFileName)
@@ -213,87 +169,39 @@ internal static class MacAppPackager
         return Path.GetFileNameWithoutExtension(iconFileName);
     }
 
-    private static object[] PlistKeyValue(string key, string value)
+    private static void ReplacePlistPlaceholder(XDocument plist, string placeholder, string value, bool optional)
     {
-        return new object[] { new XElement("key", key), new XElement("string", value) };
-    }
+        var placeholderElements = plist.Descendants("string")
+            .Where(element => element.Value == placeholder)
+            .ToArray();
 
-    private static object[] PlistKeyValue(string key, bool value)
-    {
-        return new object[] { new XElement("key", key), new XElement(value ? "true" : "false") };
-    }
+        if (placeholderElements.Length == 0)
+            throw new InvalidOperationException($"The macOS Info.plist template does not contain {placeholder}.");
 
-    private static object[] CreateDocumentTypes(string iconFileName)
-    {
-        return new object[]
+        if (!string.IsNullOrWhiteSpace(value))
         {
-            new XElement("key", "CFBundleDocumentTypes"),
-            new XElement("array",
-                CreateDocumentType("Quaver Package", "qp", "com.quavergame.package", iconFileName),
-                CreateDocumentType("Quaver Skin", "qs", "com.quavergame.skin", iconFileName),
-                CreateDocumentType("Quaver Playlist", "qpl", "com.quavergame.playlist", iconFileName))
-        };
-    }
+            foreach (var element in placeholderElements)
+                element.Value = value;
 
-    private static object[] CreateExportedTypeDeclarations(string iconFileName)
-    {
-        return new object[]
+            return;
+        }
+
+        if (!optional)
+            throw new InvalidOperationException($"A value is required for the macOS Info.plist placeholder {placeholder}.");
+
+        foreach (var element in placeholderElements)
         {
-            new XElement("key", "UTExportedTypeDeclarations"),
-            new XElement("array",
-                CreateExportedTypeDeclaration("Quaver Package", "qp", "com.quavergame.package", iconFileName),
-                CreateExportedTypeDeclaration("Quaver Skin", "qs", "com.quavergame.skin", iconFileName),
-                CreateExportedTypeDeclaration("Quaver Playlist", "qpl", "com.quavergame.playlist", iconFileName))
-        };
-    }
+            var keyElement = element.ElementsBeforeSelf().LastOrDefault();
 
-    private static object[] CreateUrlTypes()
-    {
-        return new object[]
-        {
-            new XElement("key", "CFBundleURLTypes"),
-            new XElement("array",
-                new XElement("dict",
-                    PlistKeyValue("CFBundleURLName", "Quaver URL"),
-                    PlistKeyValue("CFBundleURLRole", "Viewer"),
-                    new XElement("key", "CFBundleURLSchemes"),
-                    new XElement("array", new XElement("string", "quaver"))))
-        };
-    }
+            if (keyElement?.Name.LocalName != "key")
+            {
+                throw new InvalidOperationException(
+                    $"The optional macOS Info.plist placeholder {placeholder} is not preceded by a key.");
+            }
 
-    private static XElement CreateDocumentType(string name, string extension, string uti, string iconFileName)
-    {
-        var documentType = new XElement("dict",
-            PlistKeyValue("CFBundleTypeName", name),
-            new XElement("key", "CFBundleTypeExtensions"),
-            new XElement("array", new XElement("string", extension)),
-            PlistKeyValue("CFBundleTypeRole", "Viewer"),
-            PlistKeyValue("LSHandlerRank", "Owner"),
-            new XElement("key", "LSItemContentTypes"),
-            new XElement("array", new XElement("string", uti)));
-
-        if (!string.IsNullOrEmpty(iconFileName))
-            documentType.Add(PlistKeyValue("CFBundleTypeIconFile", iconFileName));
-
-        return documentType;
-    }
-
-    private static XElement CreateExportedTypeDeclaration(string description, string extension, string uti, string iconFileName)
-    {
-        var typeDeclaration = new XElement("dict",
-            PlistKeyValue("UTTypeIdentifier", uti),
-            PlistKeyValue("UTTypeDescription", description),
-            new XElement("key", "UTTypeConformsTo"),
-            new XElement("array", new XElement("string", "public.data")),
-            new XElement("key", "UTTypeTagSpecification"),
-            new XElement("dict",
-                new XElement("key", "public.filename-extension"),
-                new XElement("array", new XElement("string", extension))));
-
-        if (!string.IsNullOrEmpty(iconFileName))
-            typeDeclaration.Add(PlistKeyValue("UTTypeIconFile", iconFileName));
-
-        return typeDeclaration;
+            keyElement.Remove();
+            element.Remove();
+        }
     }
 
     private static string CopyIconComposerAppIcon(string resourcesPath, string currentDirectory, Config configuration)
@@ -537,52 +445,119 @@ internal static class MacAppPackager
         }
     }
 
-    private static void CreateUniversalMachOBinaries(string x64BuildPath, string arm64BuildPath, string outputBuildPath, string currentDirectory)
+    private static void ValidatePackage(string buildPath, string launcherPath, string runtimeIdentifier,
+        string architecture, string currentDirectory)
     {
-        foreach (var x64File in Directory.GetFiles(x64BuildPath, "*", SearchOption.AllDirectories))
+        var requiredMachOBinaries = new[]
         {
-            var relativePath = Path.GetRelativePath(x64BuildPath, x64File);
-            var arm64File = Path.Combine(arm64BuildPath, relativePath);
-            var outputFile = Path.Combine(outputBuildPath, relativePath);
+            launcherPath,
+            Path.Combine(buildPath, "Quaver"),
+            Path.Combine(buildPath, "libhostfxr.dylib"),
+            Path.Combine(buildPath, "libhostpolicy.dylib"),
+            Path.Combine(buildPath, "libcoreclr.dylib")
+        };
 
-            if (!File.Exists(arm64File) || !IsMachO(x64File, currentDirectory) || !IsMachO(arm64File, currentDirectory))
+        foreach (var path in requiredMachOBinaries)
+            RequireMachOArchitecture(path, architecture, currentDirectory);
+
+        RequirePeArchitecture(Path.Combine(buildPath, "Quaver.dll"), architecture);
+        RequirePeArchitecture(Path.Combine(buildPath, "System.Private.CoreLib.dll"), architecture);
+        RequireRuntimeTarget(Path.Combine(buildPath, "Quaver.deps.json"), runtimeIdentifier);
+
+        foreach (var path in Directory.GetFiles(buildPath, "*", SearchOption.AllDirectories))
+        {
+            if (!IsMachO(path, currentDirectory))
                 continue;
 
-            var x64Architectures = GetArchitectures(x64File, currentDirectory);
-            var arm64Architectures = GetArchitectures(arm64File, currentDirectory);
+            var architectures = GetArchitectures(path, currentDirectory);
 
-            if (x64Architectures.SequenceEqual(arm64Architectures))
+            if (!architectures.Contains(architecture, StringComparer.Ordinal))
             {
-                Console.WriteLine($"Skipping universal merge for {relativePath}; both files contain {string.Join(" ", x64Architectures)}.");
-                WarnIfNotUniversal(relativePath, x64Architectures);
-                continue;
+                Console.WriteLine(
+                    $"Warning: {Path.GetRelativePath(buildPath, path)} does not contain {architecture}. " +
+                    $"Architectures: {string.Join(" ", architectures)}.");
             }
+        }
 
-            if (x64Architectures.Intersect(arm64Architectures).Any())
-            {
-                if (relativePath.Equals("Quaver", StringComparison.Ordinal))
-                    throw new InvalidOperationException($"Cannot create universal Quaver executable because both publishes contain overlapping architectures. x64: {string.Join(" ", x64Architectures)}, arm64: {string.Join(" ", arm64Architectures)}");
+        Console.WriteLine($"Validated {runtimeIdentifier} boot architecture.");
+    }
 
-                Console.WriteLine($"Skipping universal merge for {relativePath}; architectures overlap. x64: {string.Join(" ", x64Architectures)}, arm64: {string.Join(" ", arm64Architectures)}.");
-                WarnIfNotUniversal(relativePath, x64Architectures.Union(arm64Architectures).OrderBy(architecture => architecture, StringComparer.Ordinal).ToArray());
-                continue;
-            }
+    private static void RequireMachOArchitecture(string path, string architecture, string currentDirectory)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Required macOS binary was not found: {path}", path);
 
-            Console.WriteLine($"Creating universal binary: {relativePath}");
-            RunCommand("lipo", new[] { "-create", x64File, arm64File, "-output", outputFile }, currentDirectory);
+        if (!IsMachO(path, currentDirectory))
+            throw new InvalidOperationException($"Required macOS binary is not Mach-O: {path}");
+
+        var architectures = GetArchitectures(path, currentDirectory);
+
+        if (!architectures.Contains(architecture, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"{path} does not contain the required {architecture} architecture. " +
+                $"Architectures: {string.Join(" ", architectures)}.");
+        }
+    }
+
+    private static void RequirePeArchitecture(string path, string architecture)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Required .NET runtime file was not found: {path}", path);
+
+        using var stream = File.OpenRead(path);
+        using var reader = new BinaryReader(stream);
+
+        if (reader.ReadUInt16() != 0x5a4d)
+            throw new InvalidOperationException($"{path} does not contain a valid DOS header.");
+
+        stream.Position = 0x3c;
+        var peHeaderOffset = reader.ReadInt32();
+
+        if (peHeaderOffset < 0 || peHeaderOffset > stream.Length - 6)
+            throw new InvalidOperationException($"{path} contains an invalid PE header offset.");
+
+        stream.Position = peHeaderOffset;
+
+        if (reader.ReadUInt32() != 0x00004550)
+            throw new InvalidOperationException($"{path} does not contain a valid PE signature.");
+
+        var machine = reader.ReadUInt16();
+        var expectedMachines = architecture == "x86_64"
+            ? new ushort[] { 0x8664, 0xc020 }
+            : new ushort[] { 0xaa64, 0xec20 };
+
+        if (!expectedMachines.Contains(machine))
+            throw new InvalidOperationException(
+                $"{path} has PE machine type 0x{machine:x4}, which does not match {architecture}.");
+    }
+
+    private static void RequireRuntimeTarget(string depsJsonPath, string runtimeIdentifier)
+    {
+        if (!File.Exists(depsJsonPath))
+            throw new FileNotFoundException($"Required .NET dependency manifest was not found: {depsJsonPath}", depsJsonPath);
+
+        using var document = JsonDocument.Parse(File.ReadAllText(depsJsonPath));
+
+        if (!document.RootElement.TryGetProperty("runtimeTarget", out var runtimeTarget) ||
+            !runtimeTarget.TryGetProperty("name", out var runtimeTargetNameElement))
+        {
+            throw new InvalidOperationException($"{depsJsonPath} does not contain runtimeTarget.name.");
+        }
+
+        var runtimeTargetName = runtimeTargetNameElement.GetString() ?? "";
+
+        if (!runtimeTargetName.EndsWith($"/{runtimeIdentifier}", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"{depsJsonPath} targets {runtimeTargetName}, but {runtimeIdentifier} is required.");
         }
     }
 
     private static bool IsMachO(string path, string currentDirectory)
     {
-        var output = RunCommandWithOutput("file", new[] { path }, currentDirectory);
+        var output = RunCommandWithOutput("file", new[] { "-b", path }, currentDirectory);
         return output.Contains("Mach-O", StringComparison.Ordinal);
-    }
-
-    private static void WarnIfNotUniversal(string relativePath, string[] architectures)
-    {
-        if (!architectures.Contains("arm64") || !architectures.Contains("x86_64"))
-            Console.WriteLine($"Warning: {relativePath} is not universal after packaging. Architectures: {string.Join(" ", architectures)}.");
     }
 
     private static string[] GetArchitectures(string path, string currentDirectory)
@@ -592,14 +567,6 @@ internal static class MacAppPackager
             .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
             .OrderBy(architecture => architecture, StringComparer.Ordinal)
             .ToArray();
-    }
-
-    private static void DeleteAndCreate(string path)
-    {
-        if (Directory.Exists(path))
-            Directory.Delete(path, true);
-
-        Directory.CreateDirectory(path);
     }
 
     private static void RunCommand(string command, string[] args, string workingDirectory)

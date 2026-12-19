@@ -24,7 +24,7 @@ namespace Quaver.Steam.Deploy.Configuration
         /// <summary>
         ///     .NET Framework
         /// </summary>
-        public string NetFramework { get; set; } = "net6.0";
+        public string NetFramework { get; set; } = "net8.0";
         
         /// <summary>
         ///     .NET Framework

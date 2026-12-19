@@ -6,6 +6,8 @@ namespace Quaver.Steam.Deploy;
 
 public class GameBuild
 {
+    internal string Platform { get; set; }
+
     internal string Name { get; set; }
 
     internal string QuaverSharedMd5 { get; set; }
@@ -20,6 +22,9 @@ public class GameBuild
     // Unused in code but required for API
     internal string QuaverServerCommon { get; set; } = " ";
 
+    internal (string QuaverSharedMd5, string QuaverApiMd5, string QuaverServerClientMd5) Hashes =>
+        (QuaverSharedMd5, QuaverApiMd5, QuaverServerClientMd5);
+
     public override string ToString()
     {
         return $"Quaver.Shared {QuaverSharedMd5} " +
@@ -27,7 +32,7 @@ public class GameBuild
                $"Quaver.Server.Client {QuaverServerClientMd5} ";
     }
 
-    public void SendBuild(string secret)
+    public bool SendBuild(string secret)
     {
         using HttpClient client = new HttpClient();
         client.DefaultRequestHeaders.Add("Authorization", $"Bearer {secret}");
@@ -48,10 +53,10 @@ public class GameBuild
         {
             var result = response.Content.ReadAsStringAsync().Result;
             Console.WriteLine("Response: " + result);
+            return true;
         }
-        else
-        {
-            Console.WriteLine("Error: " + response.StatusCode);
-        }
+
+        Console.WriteLine("Error: " + response.StatusCode);
+        return false;
     }
 }

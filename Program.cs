@@ -9,6 +9,8 @@ using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Xml.Linq;
 
 namespace Quaver.Steam.Deploy
@@ -18,6 +20,8 @@ namespace Quaver.Steam.Deploy
         private static readonly string CurrentDirectory = AppContext.BaseDirectory;
 
         private static string CompiledBuildPath => Path.Combine(CurrentDirectory, "build");
+
+        private static string BuildLogsPath => Path.Combine(CurrentDirectory, "logs");
 
         private static string SourceCodePath => Path.Combine(CurrentDirectory, "quaver");
 
@@ -32,23 +36,18 @@ namespace Quaver.Steam.Deploy
         private static string RepoBranch { get; set; }
 
         private static Config Configuration { get; set; }
+
+        private static bool UploadIntelMacBuild { get; set; }
         
         private static List<GameBuild> GameBuilds { get; set; } = new();
 
-        private static string[] Platforms { get; } =
-        {
-            "win-x64",
-            "linux-x64",
-            "osx-x64",
-            "osx-arm64",
-        };
+        private static bool IncludeIntelMacBuild => !Configuration.DeployToSteam || UploadIntelMacBuild;
 
-        private static string[] DeployPlatforms { get; } =
-        {
-            "win-x64",
-            "linux-x64",
-            "osx"
-        };
+        private static string[] Platforms => IncludeIntelMacBuild
+            ? new[] { "win-x64", "linux-x64", "osx-arm64", "osx-x64" }
+            : new[] { "win-x64", "linux-x64", "osx-arm64" };
+
+        private static string[] DeployPlatforms => Platforms;
 
         /// <summary>
         /// </summary>
@@ -61,9 +60,11 @@ namespace Quaver.Steam.Deploy
             CleanUp();
             GameVersion();
             Branch();
+            PromptForIntelMacBuild();
             CloneProject();
             BuildProject();
-            MacAppPackager.Package(CurrentDirectory, CompiledBuildPath, SourceCodePath, Version, Configuration);
+            MacAppPackager.Package(CurrentDirectory, CompiledBuildPath, SourceCodePath, Version, Configuration,
+                IncludeIntelMacBuild);
             ObfuscateClient();
             HashProject();
             SubmitHashes();
@@ -120,6 +121,39 @@ namespace Quaver.Steam.Deploy
                 RepoBranch = Console.ReadLine();
         }
 
+        private static void PromptForIntelMacBuild()
+        {
+            if (!Configuration.DeployToSteam)
+                return;
+
+            while (true)
+            {
+                Console.Write("Upload a new Intel macOS build to Steam? [y/N] ");
+                var answer = Console.ReadLine()?.Trim();
+
+                if (string.IsNullOrEmpty(answer) ||
+                    answer.Equals("n", StringComparison.OrdinalIgnoreCase) ||
+                    answer.Equals("no", StringComparison.OrdinalIgnoreCase))
+                {
+                    UploadIntelMacBuild = false;
+                    Console.WriteLine(
+                        "Skipping Intel macOS depot 980614. Intel users are not supported on this canary build; " +
+                        "the stable Intel build is unchanged.");
+                    return;
+                }
+
+                if (answer.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+                    answer.Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    UploadIntelMacBuild = true;
+                    Console.WriteLine("Intel macOS depot 980614 will be built and uploaded.");
+                    return;
+                }
+
+                Console.WriteLine("Please answer y/yes or n/no. Press Enter to skip the Intel build.");
+            }
+        }
+
         private static void CloneProject()
         {
             var scriptContent =
@@ -137,10 +171,12 @@ namespace Quaver.Steam.Deploy
             // Temporary fix until we ship Monogame dll instead of submodule
             UpdateProjectVersion(ClientProjectPath, Version);
             PrepareMacAppIcons();
+            Directory.CreateDirectory(BuildLogsPath);
 
             foreach (var platform in Platforms)
             {
-                Console.WriteLine($"Starting compiling {platform}!");
+                var logFilePath = Path.Combine(BuildLogsPath, $"build-{platform}.log");
+                Console.WriteLine($"Starting compiling {platform}! Log file: {logFilePath}");
                 var dir = Path.Combine(CompiledBuildPath, $"content-{platform}");
 
                 var succeeded = RunCommand("dotnet", new[]
@@ -155,11 +191,15 @@ namespace Quaver.Steam.Deploy
                     Configuration.NetConfiguration,
                     "-o",
                     dir,
-                    "--self-contained"
-                }, true);
+                    // "-p:PublishSingleFile=true",
+                    "--self-contained",
+                    "-clp:ErrorsOnly"
+                }, true, logFilePath);
 
                 if (!succeeded)
-                    throw new InvalidOperationException($"Failed to compile {platform}. See the dotnet publish output above.");
+                    throw new InvalidOperationException($"Failed to compile {platform}. See the full build log at: {logFilePath}");
+
+                Console.WriteLine($"Finished compiling {platform}. Full log saved to: {logFilePath}");
             }
 
             Console.WriteLine("Successfully finished compiling for all platforms!");
@@ -272,39 +312,6 @@ namespace Quaver.Steam.Deploy
             return fileName.Contains("@2x", StringComparison.OrdinalIgnoreCase) ? size * 2 : size;
         }
 
-        private static void WriteIcoFromPngs(string[] pngPaths, string outputPath)
-        {
-            using var output = new BinaryWriter(File.Create(outputPath));
-            output.Write((ushort)0);
-            output.Write((ushort)1);
-            output.Write((ushort)pngPaths.Length);
-
-            var imageOffset = 6 + pngPaths.Length * 16;
-            var pngBytes = pngPaths
-                .Select(File.ReadAllBytes)
-                .ToArray();
-
-            for (var i = 0; i < pngPaths.Length; i++)
-            {
-                var size = GetIconsetImageSize(pngPaths[i]);
-                var icoSize = size >= 256 ? 0 : size;
-
-                output.Write((byte)icoSize);
-                output.Write((byte)icoSize);
-                output.Write((byte)0);
-                output.Write((byte)0);
-                output.Write((ushort)1);
-                output.Write((ushort)32);
-                output.Write(pngBytes[i].Length);
-                output.Write(imageOffset);
-
-                imageOffset += pngBytes[i].Length;
-            }
-
-            foreach (var png in pngBytes)
-                output.Write(png);
-        }
-
         private static void ObfuscateClient()
         {
             if (!Configuration.RunReactor)
@@ -314,7 +321,7 @@ namespace Quaver.Steam.Deploy
             }
             
             Console.WriteLine("Starting obfuscating client");
-            var contentPath = Path.Combine(CompiledBuildPath, "content-osx");
+            var contentPath = Path.Combine(CompiledBuildPath, "content-osx-arm64");
             var quaverDll = Path.Combine(contentPath, "Quaver.dll");
             var quaverServerClientDll = Path.Combine(contentPath, "Quaver.Server.Client.dll");
 
@@ -363,6 +370,7 @@ namespace Quaver.Steam.Deploy
             {
                 var gameBuild = new GameBuild
                 {
+                    Platform = platform,
                     Name = Version,
                     QuaverSharedMd5 = GetHash(Path.Combine(CompiledBuildPath, $"content-{platform}", "Quaver.Shared.dll")),
                     QuaverApiMd5 = GetHash(Path.Combine(CompiledBuildPath, $"content-{platform}", "Quaver.API.dll")),
@@ -390,10 +398,22 @@ namespace Quaver.Steam.Deploy
                 return;
             }
             
+            var submittedHashes =
+                new Dictionary<(string QuaverSharedMd5, string QuaverApiMd5, string QuaverServerClientMd5), string>();
+
             foreach (var gameBuild in GameBuilds)
             {
-                Console.WriteLine(gameBuild);
-                gameBuild.SendBuild(Configuration.QuaverApijwt);
+                if (submittedHashes.TryGetValue(gameBuild.Hashes, out var matchingPlatform))
+                {
+                    Console.WriteLine(
+                        $"Skipping hash submission for {gameBuild.Platform}: all hashes match {matchingPlatform}.");
+                    continue;
+                }
+
+                Console.WriteLine($"{gameBuild.Platform}: {gameBuild}");
+
+                if (gameBuild.SendBuild(Configuration.QuaverApijwt))
+                    submittedHashes.Add(gameBuild.Hashes, gameBuild.Platform);
             }
         }
 
@@ -409,7 +429,7 @@ namespace Quaver.Steam.Deploy
             var scriptsPath = Path.Combine(CurrentDirectory, "Scripts");
             var appBuildPath = Path.Combine(scriptsPath, "app_build.vdf");
             var appBuildTemplate = File.ReadAllText(Path.Combine(scriptsPath, "app_build.template.vdf"));
-            var appBuild = appBuildTemplate.Replace("{build_desc}", $"{Version}");
+            var appBuild = CreateAppBuild(appBuildTemplate, Version, UploadIntelMacBuild);
             File.Create(appBuildPath).Dispose();
             File.WriteAllText(appBuildPath, appBuild);
             
@@ -432,6 +452,17 @@ namespace Quaver.Steam.Deploy
             Console.WriteLine("Finished deploying!");
         }
 
+        private static string CreateAppBuild(string template, string version, bool includeIntelMacBuild)
+        {
+            var intelDepotEntry = includeIntelMacBuild
+                ? "    \"980614\" \"./depot_build_980614.vdf\""
+                : "";
+
+            return template
+                .Replace("{build_desc}", version)
+                .Replace("{intel_depot_entry}", intelDepotEntry);
+        }
+
         private static string GetSteamCmdExecutableName()
         {
             return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "steamcmd.exe" : "steamcmd.sh";
@@ -451,7 +482,7 @@ namespace Quaver.Steam.Deploy
             throw new PlatformNotSupportedException("SteamCMD is only supported on Windows, macOS, and Linux.");
         }
 
-        private static bool RunCommand(string command, string args, bool showOutput = true)
+        private static bool RunCommand(string command, string args, bool showOutput = true, string logFilePath = null)
         {
             var processStartInfo = new ProcessStartInfo(command, args)
             {
@@ -463,10 +494,10 @@ namespace Quaver.Steam.Deploy
                 WindowStyle = ProcessWindowStyle.Hidden
             };
 
-            return RunProcess(processStartInfo, showOutput);
+            return RunProcess(processStartInfo, showOutput, logFilePath);
         }
 
-        private static bool RunCommand(string command, IEnumerable<string> args, bool showOutput = true)
+        private static bool RunCommand(string command, IEnumerable<string> args, bool showOutput = true, string logFilePath = null)
         {
             var processStartInfo = new ProcessStartInfo(command)
             {
@@ -481,30 +512,113 @@ namespace Quaver.Steam.Deploy
             foreach (var arg in args)
                 processStartInfo.ArgumentList.Add(arg);
 
-            return RunProcess(processStartInfo, showOutput);
+            return RunProcess(processStartInfo, showOutput, logFilePath);
         }
 
-        private static bool RunProcess(ProcessStartInfo processStartInfo, bool showOutput)
+        private static bool RunProcess(ProcessStartInfo processStartInfo, bool showOutput, string logFilePath = null)
         {
-            var process = Process.Start(processStartInfo);
+            StreamWriter logWriter = null;
 
-            if (process == null)
+            if (!string.IsNullOrWhiteSpace(logFilePath))
+            {
+                var logDirectory = Path.GetDirectoryName(logFilePath);
+                if (!string.IsNullOrEmpty(logDirectory))
+                    Directory.CreateDirectory(logDirectory);
+
+                logWriter = new StreamWriter(logFilePath, false, new UTF8Encoding(false))
+                {
+                    AutoFlush = true
+                };
+
+                logWriter.WriteLine($"Started: {DateTimeOffset.Now:O}");
+                logWriter.WriteLine($"WorkingDirectory: {processStartInfo.WorkingDirectory}");
+                logWriter.WriteLine($"Command: {FormatCommandForLog(processStartInfo)}");
+                logWriter.WriteLine(new string('-', 80));
+            }
+
+            try
+            {
+                var outputBuilder = new StringBuilder();
+                var syncRoot = new object();
+
+                using var process = new Process { StartInfo = processStartInfo };
+                using var outputWaitHandle = new ManualResetEventSlim(!processStartInfo.RedirectStandardOutput);
+                using var errorWaitHandle = new ManualResetEventSlim(!processStartInfo.RedirectStandardError);
+
+                void HandleOutputLine(DataReceivedEventArgs args, ManualResetEventSlim waitHandle)
+                {
+                    if (args.Data == null)
+                    {
+                        waitHandle.Set();
+                        return;
+                    }
+
+                    lock (syncRoot)
+                    {
+                        outputBuilder.AppendLine(args.Data);
+                        logWriter?.WriteLine(args.Data);
+                    }
+                }
+
+                if (processStartInfo.RedirectStandardOutput)
+                    process.OutputDataReceived += (_, args) => HandleOutputLine(args, outputWaitHandle);
+
+                if (processStartInfo.RedirectStandardError)
+                    process.ErrorDataReceived += (_, args) => HandleOutputLine(args, errorWaitHandle);
+
+                if (!process.Start())
+                {
+                    logWriter?.WriteLine("Failed to start process.");
+                    return false;
+                }
+
+                if (processStartInfo.RedirectStandardOutput)
+                    process.BeginOutputReadLine();
+
+                if (processStartInfo.RedirectStandardError)
+                    process.BeginErrorReadLine();
+
+                process.WaitForExit();
+                outputWaitHandle.Wait();
+                errorWaitHandle.Wait();
+
+                if (logWriter != null)
+                {
+                    logWriter.WriteLine(new string('-', 80));
+                    logWriter.WriteLine($"ExitCode: {process.ExitCode}");
+                    logWriter.WriteLine($"Finished: {DateTimeOffset.Now:O}");
+                }
+
+                if (process.ExitCode == 0)
+                    return true;
+
+                if (showOutput)
+                    Console.WriteLine(outputBuilder.ToString());
+
                 return false;
+            }
+            catch (Exception ex)
+            {
+                logWriter?.WriteLine($"Process execution failed: {ex}");
+                if (showOutput)
+                    Console.WriteLine(ex);
 
-            var output = "";
+                return false;
+            }
+            finally
+            {
+                logWriter?.Dispose();
+            }
+        }
 
-            output += process.StandardOutput.ReadToEnd();
-            output += process.StandardError.ReadToEnd();
+        private static string FormatCommandForLog(ProcessStartInfo processStartInfo)
+        {
+            if (processStartInfo.ArgumentList.Count > 0)
+                return $"{processStartInfo.FileName} {string.Join(" ", processStartInfo.ArgumentList)}";
 
-            process.WaitForExit();
-
-            if (process.ExitCode == 0)
-                return true;
-
-            if (showOutput)
-                Console.WriteLine(output);
-
-            return false;
+            return string.IsNullOrEmpty(processStartInfo.Arguments)
+                ? processStartInfo.FileName
+                : $"{processStartInfo.FileName} {processStartInfo.Arguments}";
         }
 
         private static void RunCommandInNewTerminal(string command)
